@@ -7,8 +7,13 @@ SELF_URL = os.environ.get("SELF_URL", "")
 API = "https://api.telegram.org/bot" + TOKEN
 UA = {"User-Agent": "Mozilla/5.0"}
 MAXV, MAXP = 50 * 1024 * 1024, 10 * 1024 * 1024
-W, H, FPS, STATIC = 720, 1280, 30, 3.0
+LIMIT = 45 * 1024 * 1024
+MAX_SIDE, CRF_HQ = 1920, 19
+FPS, STATIC = 30, 3.0
 FILL = os.environ.get("FILL", "1") == "1"
+CW, CH = 720, 1280
+VF = (f"scale={CW}:{CH}:force_original_aspect_ratio=decrease,"
+      f"pad={CW}:{CH}:(ow-iw)/2:(oh-ih)/2:color=black,fps={FPS}")
 
 
 def say(*a): print(*a, flush=True)
@@ -69,20 +74,45 @@ def dur(path):
     return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
 
 
-VF = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,fps={FPS}"
+def set_canvas(path):
+    """Khung = kích thước GỐC của slide đầu, chỉ chặn trần MAX_SIDE."""
+    global VF, CW, CH
+    p = subprocess.run([ff(), "-i", path], capture_output=True)
+    m = re.search(rb", (\d{2,5})x(\d{2,5})", p.stderr or b"")
+    w, h = (int(m[1]), int(m[2])) if m else (720, 1280)
+    k = min(1.0, MAX_SIDE / max(w, h))
+    CW = max(2, int(round(w * k)) // 2 * 2)
+    CH = max(2, int(round(h * k)) // 2 * 2)
+    VF = (f"scale={CW}:{CH}:force_original_aspect_ratio=decrease,"
+          f"pad={CW}:{CH}:(ow-iw)/2:(oh-ih)/2:color=black,fps={FPS}")
+    say("[canvas] %dx%d  (gốc %dx%d)" % (CW, CH, w, h))
 
 
-def norm_clip(src, out, img=False, t=STATIC):
+def norm_clip(src, out, img=False, t=STATIC, crf=CRF_HQ):
     cmd = [ff(), "-y"]
     if img: cmd += ["-loop", "1", "-t", f"{t:.3f}"]
     ex(cmd + ["-i", src, "-vf", VF, "-an", "-c:v", "libx264", "-preset", "veryfast",
-              "-crf", "23", "-pix_fmt", "yuv420p", out])
+              "-crf", str(crf), "-pix_fmt", "yuv420p", out])
 
 
-def to_h264(src, out):
-    ex([ff(), "-y", "-i", src, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=%d" % FPS,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out])
+def to_h264(src, out, crf=CRF_HQ, wscale=None):
+    vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=%d" % FPS
+    if wscale: vf = "scale=%d:-2,trunc(iw/2)*2:trunc(ih/2)*2,fps=%d" % (wscale, FPS)
+    ex([ff(), "-y", "-i", src, "-vf", vf, "-c:v", "libx264", "-preset", "veryfast",
+        "-crf", str(crf), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart", out])
+
+
+def fit_limit(path, wd):
+    """Giữ chất lượng gốc; chỉ hạ dần khi file chạm trần Telegram."""
+    if os.path.getsize(path) <= LIMIT: return path
+    say("[size] %.1fMB > limit, nén lại" % (os.path.getsize(path) / 1048576))
+    t = os.path.join(wd, "fit.mp4")
+    for crf, ws in ((24, None), (26, None), (26, 1080), (28, 720)):
+        to_h264(path, t, crf=crf, wscale=ws)
+        if os.path.getsize(t) <= LIMIT:
+            shutil.move(t, path); return path
+    shutil.move(t, path); return path
 
 
 def thumb(path, wd):
@@ -95,14 +125,12 @@ def thumb(path, wd):
 
 
 def fix(u): return "https://www.tikwm.com" + u if u.startswith("/") else u
-
 def getb(u):
     r = requests.get(fix(u), headers=UA, timeout=120); r.raise_for_status(); return r.content
-
 def wb(b, path):
     with open(path, "wb") as f: f.write(b)
-
 def save(u, path): wb(getb(u), path)
+
 
 def retry(fn, n=4, d=2):
     for i in range(n):
@@ -163,6 +191,7 @@ def put(d):
         if time.time() - ts > 1800: CACHE.pop(t, None)
     return k
 
+
 def got(k):
     v = CACHE.get(k)
     if not v or time.time() - v[0] > 1800:
@@ -183,8 +212,7 @@ def send_video(chat, path, wd, caption=None):
     if t: files["thumbnail"] = ("t.jpg", open(t, "rb"), "image/jpeg")
     data = dict(chat_id=chat, supports_streaming="true")
     if caption: data["caption"] = caption[:1000]
-    try:
-        api_up("sendVideo", files, **data)
+    try: api_up("sendVideo", files, **data)
     finally:
         for f in files.values():
             try: f[1].close()
@@ -216,7 +244,7 @@ def send_photos(chat, d):
     try:
         blobs = []
         for j, (k, u) in enumerate(it):
-            b = retry(lambda u=u: getb(u))
+            b = retry(lambda u=u: getb(u))          # ảnh: byte gốc, không đụng
             if len(b) > (MAXV if k == "v" else MAXP):
                 send(chat, "Có file vượt giới hạn Telegram."); return
             if k == "v":
@@ -231,10 +259,8 @@ def send_photos(chat, d):
                 if k == "p":
                     api_up("sendPhoto", {"photo": ("p.jpg", b, "image/jpeg")}, chat_id=chat)
                 else:
-                    p = os.path.join(wd, "one.mp4"); wb(b, p)
-                    send_video(chat, p, wd)
-            else:
-                send_album(chat, part)
+                    p = os.path.join(wd, "one.mp4"); wb(b, p); send_video(chat, p, wd)
+            else: send_album(chat, part)
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
@@ -260,13 +286,21 @@ def send_merged(chat, d):
                 save(music_url(d), p); audio = p; total = dur(p)
             except Exception as e: say("nhạc lỗi:", e)
         per = max(1.2, min(total / len(it), 8.0)) if total else STATIC
-        clips = []
+
+        srcs = []
         for i, (k, u) in enumerate(it):
             s = os.path.join(wd, f"s{i:02d}." + ("mp4" if k == "v" else "jpg"))
             retry(lambda u=u, s=s: save(u, s))
+            srcs.append((k, s))
+
+        set_canvas(srcs[0][1])          # khung gốc của slide đầu
+
+        clips = []
+        for i, (k, s) in enumerate(srcs):
             o = os.path.join(wd, f"c{i:02d}.mp4")
             norm_clip(s, o, img=(k == "p"), t=per)
             clips.append(o)
+
         if FILL and audio and total > 0:
             have = sum(dur(c) for c in clips)
             if 0.1 < have < total - 0.3:
@@ -276,6 +310,7 @@ def send_merged(chat, d):
                     for c in base:
                         n = os.path.join(wd, "r%d_%s" % (r, os.path.basename(c)))
                         shutil.copy(c, n); clips.append(n)
+
         lst = os.path.join(wd, "l.txt")
         with open(lst, "w") as f:
             for c in clips: f.write("file '%s'\n" % os.path.abspath(c).replace("'", "'\\''"))
@@ -288,22 +323,18 @@ def send_merged(chat, d):
             for c in clips: ins += ["-i", c]
             flt = "".join(f"[{i}:v]" for i in range(len(clips))) + f"concat=n={len(clips)}:v=1:a=0[v]"
             ex([ff(), "-y"] + ins + ["-filter_complex", flt, "-map", "[v]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF_HQ),
                 "-pix_fmt", "yuv420p", joined])
+
         out = os.path.join(wd, "full.mp4")
         if audio:
             ex([ff(), "-y", "-i", joined, "-i", audio, "-af", "apad", "-c:v", "copy",
-                "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart", out])
+                "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", out])
         else:
             to_h264(joined, out)
-        if os.path.getsize(out) > MAXV:
-            sm = os.path.join(wd, "sm.mp4")
-            ex([ff(), "-y", "-i", out, "-vf", "scale=540:-2", "-c:v", "libx264",
-                "-preset", "veryfast", "-crf", "30", "-c:a", "aac", "-b:a", "96k",
-                "-movflags", "+faststart", sm])
-            shutil.move(sm, out)
+        out = fit_limit(out, wd)
         title = (d.get("title") or "TikTok")[:160]
-        send_video(chat, out, wd, f"{title}\n{len(it)} mục · {dur(out):.1f}s 🎞")
+        send_video(chat, out, wd, f"{title}\n{len(it)} mục · {dur(out):.1f}s 🎞 · %dx%d" % (CW, CH))
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
@@ -317,8 +348,8 @@ def send_one_video(chat, d):
         retry(lambda: save(u, s))
         if os.path.getsize(s) > MAXV and d.get("play") and d["play"] != u:
             retry(lambda: save(d["play"], s))
-        to_h264(s, o)
-        if os.path.getsize(o) > MAXV: raise RuntimeError("Video > 50MB sau xử lý.")
+        to_h264(s, o)                    # giữ nguyên độ phân giải gốc
+        o = fit_limit(o, wd)
         send_video(chat, o, wd, "Video của bạn 🎬")
     finally:
         shutil.rmtree(wd, ignore_errors=True)
@@ -357,8 +388,7 @@ def handle(u):
         try: api("answerCallbackQuery", callback_query_id=q["id"])
         except Exception: pass
         typ, k = q["data"].split("|", 1)
-        d = got(k)
-        chat = q["message"]["chat"]["id"]
+        d = got(k); chat = q["message"]["chat"]["id"]
         if not d: send(chat, "Phiên hết hạn, gửi lại link.")
         else: deliver(chat, d, typ)
         return
@@ -372,7 +402,7 @@ def handle(u):
     for c, t in (("/photo", "ph"), ("/video", "vid"), ("/music", "aud"), ("/all", "all")):
         if txt.startswith(c): typ = t
     if txt.startswith("/start") or txt.startswith("/help") or not txt:
-        send(chat, "Gửi link TikTok — mình hiện menu: Ảnh · Video+nhạc · Nhạc · Tất cả.\n"
+        send(chat, "Gửi link TikTok — menu: Ảnh · Video+nhạc · Nhạc · Tất cả.\n"
                    "Lệnh nhanh: /photo /video /music /all (kèm link).")
         return
 
@@ -414,11 +444,11 @@ if __name__ == "__main__":
     say("[boot] python", sys.version.split()[0])
     if not TOKEN:
         say("[boot] THIẾU BOT_TOKEN"); sys.exit(1)
-    say("[boot] token OK · PORT =", os.environ.get("PORT", "8080"))
+    say("[boot] token OK · PORT =", os.environ.get("PORT", 8080))
     threading.Thread(target=health, daemon=True).start()
     threading.Thread(target=keepalive, daemon=True).start()
     try: say("[boot] ffmpeg =", ff())
-    except Exception as e: say("[boot] ffmpeg lỗi:", e)
+    except Exception: traceback.print_exc()
     try:
         run()
     except Exception:
