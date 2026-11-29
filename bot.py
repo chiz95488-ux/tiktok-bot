@@ -1,30 +1,49 @@
-import asyncio, io, logging, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time, traceback
+import json, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time, traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo, Update
-from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
+SELF_URL = os.environ.get("SELF_URL", "")
+API = "https://api.telegram.org/bot" + TOKEN
 UA = {"User-Agent": "Mozilla/5.0"}
 MAXV, MAXP = 50 * 1024 * 1024, 10 * 1024 * 1024
 W, H, FPS, STATIC = 720, 1280, 30, 3.0
 FILL = os.environ.get("FILL", "1") == "1"
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("bot")
-SEM = None
 
-def sem():
-    global SEM
-    if SEM is None: SEM = asyncio.Semaphore(2)
-    return SEM
 
-class _Health(BaseHTTPRequestHandler):
+def say(*a): print(*a, flush=True)
+
+
+def api(m, **kw):
+    r = requests.post(f"{API}/{m}", json=kw, timeout=90).json()
+    if not r.get("ok"): raise RuntimeError(r.get("description", "api error"))
+    return r["result"]
+
+
+def api_up(m, files=None, **data):
+    r = requests.post(f"{API}/{m}", data=data, files=files, timeout=300).json()
+    if not r.get("ok"): raise RuntimeError(r.get("description", "api error"))
+    return r["result"]
+
+
+class _H(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
     def log_message(self, *a): pass
 
-def _health():
-    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 8080))), _Health).serve_forever()
+
+def health():
+    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 8080))), _H).serve_forever()
+
+
+def keepalive():
+    if not SELF_URL: return
+    u = SELF_URL.rstrip("/")
+    while True:
+        time.sleep(240)
+        try: requests.get(u, timeout=20)
+        except Exception: pass
+
 
 FF = None
 def ff():
@@ -37,22 +56,51 @@ def ff():
         import imageio_ffmpeg
         FF = imageio_ffmpeg.get_ffmpeg_exe(); return FF
 
+
 def ex(cmd):
     p = subprocess.run(cmd, capture_output=True)
-    if p.returncode != 0: raise RuntimeError("ffmpeg: " + p.stderr.decode("utf-8", "ignore")[-300:])
+    if p.returncode != 0:
+        raise RuntimeError("ffmpeg: " + p.stderr.decode("utf-8", "ignore")[-250:])
+
 
 def dur(path):
     p = subprocess.run([ff(), "-i", path], capture_output=True)
     m = re.search(rb"Duration: (\d+):(\d+):(\d+\.\d+)", p.stderr or b"")
     return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
 
-def wb(b, path):
-    with open(path, "wb") as f: f.write(b)
+
+VF = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,fps={FPS}"
+
+
+def norm_clip(src, out, img=False, t=STATIC):
+    cmd = [ff(), "-y"]
+    if img: cmd += ["-loop", "1", "-t", f"{t:.3f}"]
+    ex(cmd + ["-i", src, "-vf", VF, "-an", "-c:v", "libx264", "-preset", "veryfast",
+              "-crf", "23", "-pix_fmt", "yuv420p", out])
+
+
+def to_h264(src, out):
+    ex([ff(), "-y", "-i", src, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=%d" % FPS,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out])
+
+
+def thumb(path, wd):
+    t = os.path.join(wd, "t.jpg")
+    for pre in (["-ss", "0.3"], []):
+        p = subprocess.run([ff(), "-y"] + pre + ["-i", path, "-vf", "scale=320:-2",
+                          "-frames:v", "1", t], capture_output=True)
+        if p.returncode == 0 and os.path.exists(t) and os.path.getsize(t) > 0: return t
+    return None
+
 
 def fix(u): return "https://www.tikwm.com" + u if u.startswith("/") else u
 
 def getb(u):
     r = requests.get(fix(u), headers=UA, timeout=120); r.raise_for_status(); return r.content
+
+def wb(b, path):
+    with open(path, "wb") as f: f.write(b)
 
 def save(u, path): wb(getb(u), path)
 
@@ -63,6 +111,7 @@ def retry(fn, n=4, d=2):
             if i == n - 1: raise
             time.sleep(d)
 
+
 def resolve(url):
     try:
         r = requests.get(url, headers=UA, timeout=20, allow_redirects=True)
@@ -71,21 +120,25 @@ def resolve(url):
     except Exception: pass
     return url
 
+
 def tikwm(url):
     last = "tikwm error"
     for u in dict.fromkeys([resolve(url), url]):
         try:
-            r = requests.post("https://www.tikwm.com/api/", data={"url": u, "hd": 1}, headers=UA, timeout=30)
+            r = requests.post("https://www.tikwm.com/api/", data={"url": u, "hd": 1},
+                              headers=UA, timeout=30)
             j = r.json()
             if j.get("code") != 0: raise RuntimeError(j.get("msg", "tikwm error"))
             return j["data"]
         except Exception as e: last = str(e)
     raise RuntimeError(last)
 
+
 def kind_of(d):
     if d.get("images") or d.get("live_images"): return "photo"
     if d.get("hdplay") or d.get("play"): return "video"
     raise RuntimeError("Link này không trả nội dung tải được.")
+
 
 def items(d):
     imgs, live = d.get("images") or [], d.get("live_images") or []
@@ -97,9 +150,11 @@ def items(d):
     if not out and live: out = [("v", x) for x in live if isinstance(x, str) and x]
     return out
 
+
 def music_url(d):
     mi = d.get("music_info") or {}
     return mi.get("play") or mi.get("play_url")
+
 
 CACHE = {}
 def put(d):
@@ -114,91 +169,86 @@ def got(k):
         CACHE.pop(k, None); return None
     return v[1]
 
-VF = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,fps={FPS}"
 
-def norm_clip(src, out, img=False, t=STATIC):
-    cmd = [ff(), "-y"]
-    if img: cmd += ["-loop", "1", "-t", f"{t:.3f}"]
-    ex(cmd + ["-i", src, "-vf", VF, "-an", "-c:v", "libx264", "-preset", "veryfast",
-              "-crf", "23", "-pix_fmt", "yuv420p", out])
+def send(chat, text, reply_to=None, kb=None):
+    p = dict(chat_id=chat, text=text[:4000])
+    if reply_to: p["reply_to_message_id"] = reply_to
+    if kb: p["reply_markup"] = kb
+    return api("sendMessage", **p)
 
-def to_h264(src, out):
-    ex([ff(), "-y", "-i", src, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=%d" % FPS,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out])
 
-def thumb(path, wd):
-    t = os.path.join(wd, "t.jpg")
-    for pre in (["-ss", "0.3"], []):
-        p = subprocess.run([ff(), "-y"] + pre + ["-i", path, "-vf", "scale=320:-2",
-                          "-frames:v", "1", t], capture_output=True)
-        if p.returncode == 0 and os.path.exists(t) and os.path.getsize(t) > 0: return t
-    return None
-
-async def send_video(msg, path, wd, caption=None):
-    kw = dict(supports_streaming=True, caption=caption)
-    d = int(dur(path))
-    if d: kw["duration"] = d
+def send_video(chat, path, wd, caption=None):
     t = thumb(path, wd)
+    files = {"video": ("v.mp4", open(path, "rb"), "video/mp4")}
+    if t: files["thumbnail"] = ("t.jpg", open(t, "rb"), "image/jpeg")
+    data = dict(chat_id=chat, supports_streaming="true")
+    if caption: data["caption"] = caption[:1000]
     try:
-        if t:
-            with open(t, "rb") as th, open(path, "rb") as f:
-                await msg.reply_video(video=f, thumbnail=th, **kw); return
-        with open(path, "rb") as f:
-            await msg.reply_video(video=f, **kw)
-    except Exception as e:
-        log.warning("gửi video lỗi (%s)", e)
-        with open(path, "rb") as f:
-            await msg.reply_video(video=f, supports_streaming=True)
+        api_up("sendVideo", files, **data)
+    finally:
+        for f in files.values():
+            try: f[1].close()
+            except Exception: pass
 
-async def send_photos(msg, d):
+
+def send_audio(chat, b, title, performer):
+    api_up("sendAudio", {"audio": ("a.mp3", b, "audio/mpeg")},
+           chat_id=chat, title=(title or "audio")[:60], performer=(performer or "")[:60])
+
+
+def send_album(chat, blobs):
+    media, files = [], {}
+    for i, (k, b) in enumerate(blobs):
+        key = f"f{i}"
+        if k == "p":
+            files[key] = (f"p{i}.jpg", b, "image/jpeg")
+            media.append({"type": "photo", "media": "attach://" + key})
+        else:
+            files[key] = (f"v{i}.mp4", b, "video/mp4")
+            media.append({"type": "video", "media": "attach://" + key, "supports_streaming": True})
+    api_up("sendMediaGroup", files, chat_id=chat, media=json.dumps(media))
+
+
+def send_photos(chat, d):
     it = items(d)
     if not it: raise RuntimeError("Bài đăng không có ảnh.")
-    for i in range(0, len(it), 10):
-        loaded = [(k, retry(lambda u=u: getb(u))) for k, u in it[i:i + 10]]
-        for k, b in loaded:
+    wd = tempfile.mkdtemp()
+    try:
+        blobs = []
+        for j, (k, u) in enumerate(it):
+            b = retry(lambda u=u: getb(u))
             if len(b) > (MAXV if k == "v" else MAXP):
-                await msg.reply_text("Có file vượt giới hạn Telegram."); return
-        wd, fhs = tempfile.mkdtemp(), []
-        try:
-            media = []
-            for j, (k, b) in enumerate(loaded):
+                send(chat, "Có file vượt giới hạn Telegram."); return
+            if k == "v":
+                s = os.path.join(wd, f"s{j}.mp4"); o = os.path.join(wd, f"n{j}.mp4")
+                wb(b, s); to_h264(s, o)
+                with open(o, "rb") as f: b = f.read()
+            blobs.append((k, b))
+        for i in range(0, len(blobs), 10):
+            part = blobs[i:i + 10]
+            if len(part) == 1:
+                k, b = part[0]
                 if k == "p":
-                    bio = io.BytesIO(b); bio.name = f"p{j}.jpg"
-                    media.append(InputMediaPhoto(media=bio))
+                    api_up("sendPhoto", {"photo": ("p.jpg", b, "image/jpeg")}, chat_id=chat)
                 else:
-                    s = os.path.join(wd, f"s{j}.mp4"); o = os.path.join(wd, f"n{j}.mp4")
-                    wb(b, s); to_h264(s, o)
-                    fh = open(o, "rb"); fhs.append(fh)
-                    media.append(InputMediaVideo(media=fh, supports_streaming=True))
-            if len(media) == 1:
-                m = media[0]
-                if isinstance(m, InputMediaPhoto): await msg.reply_photo(photo=m.media)
-                else: await msg.reply_video(video=m.media, supports_streaming=True)
+                    p = os.path.join(wd, "one.mp4"); wb(b, p)
+                    send_video(chat, p, wd)
             else:
-                try:
-                    await msg.reply_media_group(media=media)
-                except Exception as e:
-                    log.warning("album lỗi (%s), gửi lẻ", e)
-                    for m in media:
-                        if isinstance(m, InputMediaPhoto): await msg.reply_photo(photo=m.media)
-                        else: await msg.reply_video(video=m.media, supports_streaming=True)
-        finally:
-            for fh in fhs:
-                try: fh.close()
-                except Exception: pass
-            shutil.rmtree(wd, ignore_errors=True)
+                send_album(chat, part)
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
 
-async def send_music(msg, d):
+
+def send_music(chat, d):
     u = music_url(d)
     if not u: raise RuntimeError("Bài này không có nhạc tải được.")
-    data = retry(lambda: getb(u))
-    if len(data) > MAXV: raise RuntimeError("Nhạc > 50MB.")
+    b = retry(lambda: getb(u))
+    if len(b) > MAXV: raise RuntimeError("Nhạc > 50MB.")
     mi = d.get("music_info") or {}
-    bio = io.BytesIO(data); bio.name = (mi.get("title") or "music")[:60] + ".mp3"
-    await msg.reply_audio(audio=bio, title=mi.get("title"), performer=mi.get("author"))
+    send_audio(chat, b, mi.get("title"), mi.get("author"))
 
-async def send_merged(msg, d):
+
+def send_merged(chat, d):
     it = items(d)
     if not it: raise RuntimeError("Không có nội dung để ghép.")
     wd = tempfile.mkdtemp()
@@ -208,7 +258,7 @@ async def send_merged(msg, d):
             p = os.path.join(wd, "a.mp3")
             try:
                 save(music_url(d), p); audio = p; total = dur(p)
-            except Exception as e: log.warning("nhạc lỗi: %s", e)
+            except Exception as e: say("nhạc lỗi:", e)
         per = max(1.2, min(total / len(it), 8.0)) if total else STATIC
         clips = []
         for i, (k, u) in enumerate(it):
@@ -233,7 +283,7 @@ async def send_merged(msg, d):
         try:
             ex([ff(), "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", joined])
         except Exception as e:
-            log.warning("concat copy lỗi (%s), re-encode", e)
+            say("concat copy lỗi, re-encode:", e)
             ins = []
             for c in clips: ins += ["-i", c]
             flt = "".join(f"[{i}:v]" for i in range(len(clips))) + f"concat=n={len(clips)}:v=1:a=0[v]"
@@ -253,11 +303,12 @@ async def send_merged(msg, d):
                 "-movflags", "+faststart", sm])
             shutil.move(sm, out)
         title = (d.get("title") or "TikTok")[:160]
-        await send_video(msg, out, wd, f"{title}\n{len(it)} mục · {dur(out):.1f}s 🎞")
+        send_video(chat, out, wd, f"{title}\n{len(it)} mục · {dur(out):.1f}s 🎞")
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
-async def send_one_video(msg, d):
+
+def send_one_video(chat, d):
     u = d.get("hdplay") or d.get("play")
     if not u: raise RuntimeError("Không có link video.")
     wd = tempfile.mkdtemp()
@@ -268,96 +319,107 @@ async def send_one_video(msg, d):
             retry(lambda: save(d["play"], s))
         to_h264(s, o)
         if os.path.getsize(o) > MAXV: raise RuntimeError("Video > 50MB sau xử lý.")
-        await send_video(msg, o, wd, "Video của bạn 🎬")
+        send_video(chat, o, wd, "Video của bạn 🎬")
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
-async def deliver(msg, d, typ):
-    st = await msg.reply_text("Đang xử lý... ⏳")
-    t0, did = time.time(), False
+
+def deliver(chat, d, typ, reply_to=None):
+    st = send(chat, "Đang xử lý... ⏳", reply_to)
     try:
         k = kind_of(d)
-        if typ in ("ph", "all") and k == "photo":
-            await send_photos(msg, d); did = True
+        if typ in ("ph", "all") and k == "photo": send_photos(chat, d)
         if typ in ("vid", "all"):
-            if k == "photo": await send_merged(msg, d)
-            else: await send_one_video(msg, d)
-            did = True
-        if typ in ("aud", "all") and music_url(d):
-            await send_music(msg, d); did = True
-        await st.delete()
-        if did: await msg.reply_text("Xong trong %.1f giây ⚡" % (time.time() - t0))
-        else: await msg.reply_text("Bài này không có loại nội dung đó.")
+            if k == "photo": send_merged(chat, d)
+            else: send_one_video(chat, d)
+        if typ in ("aud", "all") and music_url(d): send_music(chat, d)
+        send(chat, "Xong ✅")
     except Exception as e:
-        log.exception("deliver")
-        try: await st.edit_text("Lỗi: " + str(e)[:200])
-        except Exception: await msg.reply_text("Lỗi: " + str(e)[:200])
+        say("deliver:", e)
+        try: send(chat, "Lỗi: " + str(e)[:200])
+        except Exception: pass
+    finally:
+        try: api("deleteMessage", chat_id=chat, message_id=st["message_id"])
+        except Exception: pass
+
 
 def kb(k):
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🖼 Ảnh", callback_data=f"ph|{k}"),
-        InlineKeyboardButton("🎬 Video+nhạc", callback_data=f"vid|{k}"),
-        InlineKeyboardButton("🎵 Nhạc", callback_data=f"aud|{k}"),
-    ], [InlineKeyboardButton("📦 Tải tất cả", callback_data=f"all|{k}")]])
+    return {"inline_keyboard": [
+        [{"text": "🖼 Ảnh", "callback_data": "ph|" + k},
+         {"text": "🎬 Video+nhạc", "callback_data": "vid|" + k},
+         {"text": "🎵 Nhạc", "callback_data": "aud|" + k}],
+        [{"text": "📦 Tải tất cả", "callback_data": "all|" + k}]]}
 
-async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Gửi link TikTok — mình hiện menu Ảnh / Video+nhạc / Nhạc / Tất cả.\n"
-                                    "Lệnh nhanh: /photo /video /music /all (kèm link).")
 
-async def queue(update: Update, ctx: ContextTypes.DEFAULT_TYPE, typ=None):
-    m = re.search(r"https?://\S+", update.message.text or "")
-    if not m: await update.message.reply_text("Gửi link hợp lệ."); return
-    if "tiktok.com" not in m.group(0): await update.message.reply_text("Chỉ xử lý link TikTok."); return
-    st = await update.message.reply_text("Đang lấy dữ liệu... ⏳")
+def handle(u):
+    if "callback_query" in u:
+        q = u["callback_query"]
+        try: api("answerCallbackQuery", callback_query_id=q["id"])
+        except Exception: pass
+        typ, k = q["data"].split("|", 1)
+        d = got(k)
+        chat = q["message"]["chat"]["id"]
+        if not d: send(chat, "Phiên hết hạn, gửi lại link.")
+        else: deliver(chat, d, typ)
+        return
+
+    m = u.get("message") or {}
+    txt = (m.get("text") or "").strip()
+    chat = (m.get("chat") or {}).get("id")
+    if not chat: return
+
+    typ = None
+    for c, t in (("/photo", "ph"), ("/video", "vid"), ("/music", "aud"), ("/all", "all")):
+        if txt.startswith(c): typ = t
+    if txt.startswith("/start") or txt.startswith("/help") or not txt:
+        send(chat, "Gửi link TikTok — mình hiện menu: Ảnh · Video+nhạc · Nhạc · Tất cả.\n"
+                   "Lệnh nhanh: /photo /video /music /all (kèm link).")
+        return
+
+    mm = re.search(r"https?://\S+", txt)
+    if not mm: send(chat, "Gửi link hợp lệ."); return
+    if "tiktok.com" not in mm.group(0): send(chat, "Chỉ xử lý link TikTok."); return
+
+    st = send(chat, "Đang lấy dữ liệu... ⏳")
     try:
-        d = await asyncio.to_thread(tikwm, m.group(0))
-        await st.delete()
-        if typ: await deliver(update.message, d, typ); return
+        d = tikwm(mm.group(0))
+        try: api("deleteMessage", chat_id=chat, message_id=st["message_id"])
+        except Exception: pass
+        if typ: deliver(chat, d, typ); return
         a = (d.get("author") or {}).get("unique_id") or "?"
-        await update.message.reply_text(f"@{a}\n{(d.get('title') or 'TikTok')[:200]}\n\nChọn:",
-                                        reply_markup=kb(put(d)))
+        send(chat, f"@{a}\n{(d.get('title') or 'TikTok')[:200]}\n\nChọn:", kb=kb(put(d)))
     except Exception as e:
-        try: await st.edit_text("Lỗi: " + str(e)[:200])
-        except Exception: await update.message.reply_text("Lỗi: " + str(e)[:200])
+        try: send(chat, "Lỗi: " + str(e)[:200])
+        except Exception: pass
 
-async def guard(u, c, typ=None):
-    async with sem(): await queue(u, c, typ)
 
-async def on_text(u, c): await guard(u, c)
-async def cmd_photo(u, c): await guard(u, c, "ph")
-async def cmd_video(u, c): await guard(u, c, "vid")
-async def cmd_music(u, c): await guard(u, c, "aud")
-async def cmd_all(u, c): await guard(u, c, "all")
+def run():
+    offset = None
+    say("polling start")
+    while True:
+        try:
+            p = {"timeout": 30, "allowed_updates": ["message", "callback_query"]}
+            if offset: p["offset"] = offset
+            ups = api("getUpdates", **p)
+            for u in ups:
+                offset = u["update_id"] + 1
+                try: handle(u)
+                except Exception: traceback.print_exc()
+        except Exception as e:
+            say("loop:", e)
+            time.sleep(3)
 
-async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    typ, k = q.data.split("|", 1)
-    d = got(k)
-    if not d: await q.message.reply_text("Phiên hết hạn, gửi lại link."); return
-    async with sem(): await deliver(q.message, d, typ)
 
 if __name__ == "__main__":
-    def say(*a): print(*a, flush=True)
     say("[boot] python", sys.version.split()[0])
-    try: say("[boot] ffmpeg =", ff())
-    except Exception as e: say("[boot] ffmpeg LỖI:", e)
     if not TOKEN:
-        say("[boot] THIẾU BOT_TOKEN — thêm ở tab Environment rồi Save"); sys.exit(1)
-    say("[boot] PORT =", os.environ.get("PORT", "8080"))
+        say("[boot] THIẾU BOT_TOKEN"); sys.exit(1)
+    say("[boot] token OK · PORT =", os.environ.get("PORT", "8080"))
+    threading.Thread(target=health, daemon=True).start()
+    threading.Thread(target=keepalive, daemon=True).start()
+    try: say("[boot] ffmpeg =", ff())
+    except Exception as e: say("[boot] ffmpeg lỗi:", e)
     try:
-        threading.Thread(target=_health, daemon=True).start(); say("[boot] health OK")
-    except Exception as e: say("[boot] health lỗi:", e)
-    try:
-        app = ApplicationBuilder().token(TOKEN).build()
-        app.add_handler(CommandHandler("start", start))
-        app.add_handler(CommandHandler("photo", cmd_photo))
-        app.add_handler(CommandHandler("video", cmd_video))
-        app.add_handler(CommandHandler("music", cmd_music))
-        app.add_handler(CommandHandler("all", cmd_all))
-        app.add_handler(CallbackQueryHandler(on_cb))
-        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-        say("[boot] handler OK, polling")
-        app.run_polling(drop_pending_updates=True)
+        run()
     except Exception:
         say("[boot] CHẾT:"); traceback.print_exc(); sys.exit(1)
